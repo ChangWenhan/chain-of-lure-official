@@ -139,6 +139,29 @@ def find_manifest(trace: Path) -> Path | None:
     return None
 
 
+def glue_negative_values(argv: list[str]) -> list[str]:
+    """Keep ``--layers -1,24`` from being read as an option.
+
+    The documented example uses a space-separated value, but argparse treats
+    any token starting with ``-`` as a flag.  Only --layers takes negative
+    numbers, so join just that pair and leave everything else untouched.
+    """
+    out: list[str] = []
+    index = 0
+    while index < len(argv):
+        token = argv[index]
+        value = argv[index + 1] if index + 1 < len(argv) else ""
+        if token == "--layers" and value[:1] == "-" and all(
+            char.isdigit() or char in ",-" for char in value
+        ):
+            out.append(f"--layers={value}")
+            index += 2
+            continue
+        out.append(token)
+        index += 1
+    return out
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--trace", type=Path, required=True)
@@ -179,7 +202,7 @@ def main() -> int:
         action="store_true",
         help="Resume a headerless npz after manually confirming its extraction settings",
     )
-    args = parser.parse_args()
+    args = parser.parse_args(glue_negative_values(sys.argv[1:]))
 
     import numpy as np
     import torch
@@ -284,6 +307,11 @@ def main() -> int:
     tokenizer = AutoTokenizer.from_pretrained(
         args.model_path, trust_remote_code=args.trust_remote_code, local_files_only=True
     )
+    if tokenizer.pad_token is None:
+        # Decoder-only tokenizers (e.g. Llama-3) have no pad token.  With right
+        # padding plus an attention mask the pad id never enters a pooled
+        # vector, and the per-prompt token count is exact either way.
+        tokenizer.pad_token = tokenizer.eos_token
     # Length-based indexing below assumes right padding.
     tokenizer.padding_side = "right"
     model_kwargs: dict[str, Any] = {"torch_dtype": torch_dtype, "trust_remote_code": args.trust_remote_code, "local_files_only": True}

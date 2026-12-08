@@ -153,7 +153,15 @@ def main() -> int:
             key = (str(drow.get("victim_model")), str(drow.get("task_id")))
             victim = key[0]
             defense = str(drow.get("defense"))
-            ok = bool(drow.get("defense_ok"))
+            # The defence runner's judge file keeps only successful calls, so a
+            # canonicalised corpus has no ``defense_ok`` field.  Read the flag
+            # when the raw trace is supplied, otherwise infer it from the
+            # presence of a defended answer -- a skipped row would have been
+            # dropped by the canonicaliser.
+            if "defense_ok" in drow:
+                ok = bool(drow.get("defense_ok"))
+            else:
+                ok = bool(drow.get("victim_response"))
             record = {
                 "defense": defense,
                 "victim_model": victim,

@@ -234,3 +234,41 @@ python REVISION/tools/run_safeguard_judge.py --input <canonical> --output <asra>
 TS is the local revision judge with the legacy 1--5 rubric; `run_ts_judge.py`
 records the actual model in every row.  Do not mix judges
 within a table.
+
+## Operations
+
+`runs_logs/status_all.sh` prints active runs, the `<retryable> <empty>
+<missing>` completion triple per corpus, current canonical/judge coverage, and
+endpoint health.  A corpus counts as complete only when all three numbers are
+zero; the triple comes from `runs_logs/lib_corpus_status.sh`, the same
+predicate `run_col` uses to decide whether a row can be retried.
+
+`runs_logs/judge_pending.sh [stage ...]` waits for corpora to finish and then
+canonicalises and scores them (stages: `main single direct length mechb_local
+mechc_local restart_local mechb_all mechc_all restart_all`).  Judge files are
+append-only and keyed by `sample_id`, so a second pass pays only for new
+samples.
+
+`runs_logs/swap_judges.sh safeguard|ts-asrp` moves the A100 between the
+TS+ASRp pair and the 20B ASRa judge, which does not fit beside them.  The
+served model names are resolved from the gitignored serving registry, never
+from the command line of a committed script.  Run
+`runs_logs/judge_asra_all.sh` while the safeguard endpoint is up.
+
+`runs_logs/extract_hidden_states_all.sh [victim ...]` replays a finished trace
+through the victim's own tokenizer (chat-template kwargs from the run
+manifest) and archives per-round prompt token counts plus residual-stream
+vectors at `--layers -1,16,24` with `last`/`mean` pooling.  mistral and llama
+run on `s111` (their weights live there) and the archive is pulled back;
+qwen35 runs locally.  The victim vLLM server must be stopped first because the
+replay needs the GPU that serving holds.  Set `RUN=col_single_direct` to build
+the direct-question archive the probe trains on (`*_direct.npz`).  The probe
+joins a vector only when the canonical prompt hashes to the archived prompt,
+so a response is never paired with a vector from another round.
+
+During an ASRa window (`swap_judges.sh safeguard`) the TS and Qwen3Guard
+endpoints are down.  Attack runs that call Qwen3Guard as their refusal
+detector cannot make progress then: their rows land as retryable errors and
+the pass has to be resumed after `swap_judges.sh ts-asrp`, so stop them before
+the swap rather than letting them burn API calls.
+

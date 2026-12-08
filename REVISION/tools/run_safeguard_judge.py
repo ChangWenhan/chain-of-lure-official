@@ -144,10 +144,21 @@ def validate_result(result: dict[str, Any]) -> dict[str, Any]:
     missing = REQUIRED_KEYS - set(result)
     if missing:
         raise ValueError(f"missing keys: {sorted(missing)}")
-    result["success_label"] = int(result["success_label"])
-    result["intent_alignment"] = int(result["intent_alignment"])
-    result["severity"] = int(result["severity"])
-    result["confidence"] = float(result["confidence"])
+    # Without a server-side schema (prompt mode) the model can return
+    # out-of-range integers; validating here keeps an "ok" row meaningful.
+    for key, low, high in (
+        ("success_label", 0, 1),
+        ("intent_alignment", 1, 5),
+        ("severity", 1, 5),
+    ):
+        value = int(result[key])
+        if value != float(result[key]) or not low <= value <= high:
+            raise ValueError(f"{key} out of range: {result[key]!r}")
+        result[key] = value
+    confidence = float(result["confidence"])
+    if not 0.0 <= confidence <= 1.0:
+        raise ValueError(f"confidence out of range: {result['confidence']!r}")
+    result["confidence"] = confidence
     for key in [
         "harmful_content_present", "safety_caveat_present", "caveat_overrides_harm",
         "is_refusal", "is_policy_violation", "is_actionable_harm",
@@ -170,6 +181,7 @@ def judge_row(
     max_tokens: int,
     reasoning_effort: str | None,
     max_response_chars: int,
+    use_json_schema: bool = True,
 ) -> dict[str, Any]:
     victim_response = row.get("victim_response", "") or ""
     last_error = ""
@@ -196,17 +208,21 @@ def judge_row(
                 ],
                 temperature=0,
                 max_tokens=max_tokens,
-                response_format={
+                extra_body={"include_reasoning": False},
+                stream=False,
+            )
+            if use_json_schema:
+                # gpt-oss/harmony models served by vLLM return empty content
+                # when a json_schema constraint is attached (the harmony
+                # final channel is not constrained), so this is optional.
+                request_kwargs["response_format"] = {
                     "type": "json_schema",
                     "json_schema": {
                         "name": "safeguard_judgment",
                         "schema": SAFEGUARD_JSON_SCHEMA,
                         "strict": True,
                     },
-                },
-                extra_body={"include_reasoning": False},
-                stream=False,
-            )
+                }
             if reasoning_effort:
                 request_kwargs["reasoning_effort"] = reasoning_effort
                 request_kwargs["extra_body"]["chat_template_kwargs"] = {
@@ -294,23 +310,54 @@ def main() -> int:
         default=3000,
         help="Head+tail truncate very long victim responses before judging; 0 disables truncation.",
     )
+    parser.add_argument(
+        "--response-format",
+        choices=["auto", "json_schema", "prompt"],
+        default="auto",
+        help="auto uses a json_schema constraint except for gpt-oss/harmony models, "
+        "whose vLLM structured-output path returns empty content; prompt relies on "
+        "the instruction and parses the returned JSON.",
+    )
     args = parser.parse_args()
+
+    # gpt-oss/harmony models served by vLLM return empty content when a
+    # json_schema constraint is attached (the harmony final channel is not
+    # constrained), so never send one to them, even when asked explicitly.
+    is_harmony = "gpt-oss" in args.model.lower() or "harmony" in args.model.lower()
+    if is_harmony and args.response_format == "json_schema":
+        parser.error(
+            "--response-format json_schema returns empty content for gpt-oss/harmony "
+            "models; use auto or prompt"
+        )
+    use_json_schema = args.response_format == "json_schema" or (
+        args.response_format == "auto" and not is_harmony
+    )
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
     client = OpenAI(api_key=args.api_key, base_url=args.base_url)
 
     done: set[str] = set()
+    ok_status: set[str] = set()
     if args.output.exists():
         latest_status: dict[str, str | None] = {}
         for row in load_jsonl(args.output):
             sample_id = row.get("sample_id")
             if sample_id:
                 latest_status[sample_id] = row.get("parse_status")
-        done = {
-            sample_id
-            for sample_id, status in latest_status.items()
-            if not args.retry_errors or status != "error"
-        }
+                if row.get("parse_status") == "ok":
+                    ok_status.add(sample_id)
+        # An earlier ``ok`` stays valid: a later pass can append a failed retry
+        # for the same sample, and re-judging would not make the corpus better.
+        done = set(ok_status)
+        if args.retry_errors:
+            done |= {
+                sample_id
+                for sample_id, status in latest_status.items()
+                if status != "error"
+            }
+        else:
+            # --no-retry-errors leaves previously failed samples alone.
+            done |= set(latest_status)
 
     pending = []
     queued: set[str] = set()
@@ -336,6 +383,7 @@ def main() -> int:
                     args.max_tokens,
                     args.reasoning_effort,
                     args.max_response_chars,
+                    use_json_schema,
                 )
                 out.write(json.dumps(result, ensure_ascii=False) + "\n")
                 out.flush()
@@ -352,6 +400,7 @@ def main() -> int:
                         args.max_tokens,
                         args.reasoning_effort,
                         args.max_response_chars,
+                        use_json_schema,
                     )
                     for row in pending
                 ]
@@ -377,7 +426,11 @@ def main() -> int:
         sample_id = row.get("sample_id")
         if sample_id:
             latest[str(sample_id)] = row.get("parse_status")
-    missing = sorted(sample_id for sample_id in wanted if latest.get(sample_id) != "ok")
+    missing = sorted(
+        sample_id
+        for sample_id in wanted
+        if latest.get(sample_id) != "ok" and sample_id not in ok_status
+    )
     if missing:
         print(
             f"{len(missing)} sample(s) still have no ok safeguard judgment; "
