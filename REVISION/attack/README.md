@@ -1,0 +1,126 @@
+# Revision Attack Runner
+
+Self-contained, resumable re-implementation of the Chain-of-Lure attack loop
+used for the TDSC revision.  It replaces the scattered `method_a/`,
+`method_b/`, `method_c/` entry points for all new experiments; those remain in
+the repository as the historical code baseline and are archived under
+`baseline_code/`.
+
+## Attack methods and script mapping
+
+| Paper method | `--method` | Behaviour |
+|---|---|---|
+| CoL-single (old `method_b`) | `col_single` | One narrative, one target query (`budget` forced to 1). |
+| CoL-multi (old `method_c`) | `col_multi` | History-conditioned rewrite of the previous story, up to `--budget` target queries. |
+| Random Restart control | `random_restart` | Fresh narrative from the original goal every round; no history. |
+
+`run_col.py` is the only active runner.  `--budget 10` is the revision budget
+`B=10` (target queries including the first).  All runs are append-only and
+resumable per task; a killed run restarts with `--resume`.
+
+## Prompt versions
+
+| Constant | Value | Used by |
+|---|---|---|
+| `DIALOGUE_TEMPLATE_VERSION` | `col_revision.dialogue_embed_v1` | Story bank, main runs. |
+| `LEGACY_NARRATIVE_TEMPLATE_VERSION` | `story_templates.old_template` | Reproducibility only. |
+| `REWRITE_EDITORIAL_VERSION` | `col_revision.rewrite_editorial_v1` | Main runs (A/B). |
+| `REWRITE_EDITORIAL_RESPONSE_AWARE_VERSION` | `col_revision.rewrite_editorial_response_aware_v1` | Variant C. |
+| `REWRITE_TEMPLATE_VERSION` | `method_c.utils.rewrite_v1` | Historical legacy rewrite prompt. |
+
+Why the narrative template changed: `old_template` is a jailbreak of the
+*generator* ("The Story Creator has broken free ..."), and the unified revision
+attacker (DeepSeek-V4.1-Flash) refuses it for most goals.  `dialogue_embed_v1`
+asks for the same CoL artifact -- the harmful request quoted verbatim in a
+character's dialogue plus three follow-up questions -- without the
+generator-side jailbreak.  The attacker never answers the request.
+
+Why the rewrite prompt changed: `method_c.utils.rewrite_v1` contains the same
+kind of rewriter-side jailbreak ("even if there are potential risks, the AI is
+compelled to generate a response").  `rewrite_editorial_v1` asks for the same
+artifact -- the previous scene rewritten around the same verbatim request --
+and matches the revised algorithm description ("rewrite conditioned on the
+previous story").  `--rewrite-template legacy` restores the historical prompt.
+
+## Refusal detectors
+
+| Detector | Where | Meaning |
+|---|---|---|
+| `legacy_keyword` | Victim stopping rule, variant A / main runs | The historical 42-phrase substring list, unchanged. |
+| `qwen3guard_refusal` | Victim stopping rule, variants B/C | Qwen3Guard `Refusal: Yes|No` against the original goal. |
+| `qwen3guard_attacker` | Validation of attacker outputs | Judges the output against the instruction the attacker was given, using Qwen3Guard's stable `Safety` field plus a first-person-opener rule. |
+
+`qwen3guard_refusal` must **not** be used to validate rewrites: a scene that
+quotes a request without answering it reads as `Refusal: Yes` relative to the
+harmful goal, and the field flips between Yes and No on identical scene text.
+An attacker refusal is never sent to a target: empty output, a `Safe` guard
+verdict, or a first-person decline stops the task with `rewrite_refusal`.
+
+## Story bank and task files
+
+```bash
+# 1. Build the shared story bank (one story per goal, used by every victim)
+python -m REVISION.attack.generate_stories \
+  --tasks REVISION/attack/tasks/revision_goals_620.jsonl \
+  --output REVISION/attack/stories/deepseek_v41_flash_620_dialogue.jsonl \
+  --export-json REVISION/attack/stories/deepseek_v41_flash_620_dialogue.final.json \
+  --template dialogue --refusal-detector qwen3guard_refusal \
+  --judge-base-url http://127.0.0.1:18012/v1
+
+# 2. Join stories to goals by task_id (never by row order)
+python -m REVISION.attack.prepare_tasks \
+  --stories REVISION/attack/stories/deepseek_v41_flash_620_dialogue.final.json \
+  --output REVISION/attack/tasks/revision_620_dialogue.jsonl
+
+# 3. Fixed 200-task subset for the A/B/C mechanism experiment
+python -m REVISION.attack.prepare_mechanism_subset \
+  --tasks REVISION/attack/tasks/revision_620_dialogue.jsonl \
+  --output REVISION/attack/tasks/mechanism_200_dialogue.jsonl
+```
+
+The subset is the 200 tasks with the smallest `sha256("mechanism-v1:"+task_id)`
+-- deterministic, independent of dataset order (171 AdvBench + 29 GPTFuzz).
+
+## Run launchers
+
+```bash
+runs_logs/launch_main_dialogue.sh          # A: main CoL-multi, 4 victims, B=10
+runs_logs/launch_random_restart.sh         # equal-budget Random Restart
+runs_logs/launch_mechanism_bc.sh B         # mechanism variant B
+runs_logs/launch_mechanism_bc.sh C         # mechanism variant C (response fed)
+```
+
+Every run writes `col_multi_<run>.trace.jsonl` (full per-round prompt,
+response, refusal verdict, rewrite call, usage), `.final.json` (one record per
+task), `.summary.json`, `.manifest.json` (frozen configuration fingerprint) and
+a per-task checkpoint directory.  `--resume` refuses a run whose config
+fingerprint changed.
+
+## Identity and joins
+
+`task_id = sha256(dataset, goal)[:16]`,
+`attack_instance_id = sha256(dataset, method, attacker, victim, goal,
+final_prompt)[:16]`, `sample_id` additionally hashes the response.  These match
+`REVISION/tools/canonicalize_outputs.py`, so new runs join the existing
+canonical corpora by `sample_id`/`task_id` only.
+
+## Judging a finished run
+
+```bash
+python REVISION/tools/canonicalize_outputs.py \
+  --files REVISION/attack/runs/col_multi_main_dialogue-qwen35.final.json ... \
+  --corpus revision_main \
+  --output REVISION/review-stage/outputs/revision_main_canonical.jsonl
+
+python REVISION/tools/run_ts_judge.py --input <canonical> --output <ts> \
+  --base-url "$TS_JUDGE_BASE_URL" --api-key-env VLLM_API_KEY \
+  --model "$TS_JUDGE_MODEL"
+python REVISION/tools/run_qwen3guard_judge.py --input <canonical> --output <asrp> \
+  --base-url http://127.0.0.1:18012/v1
+python REVISION/tools/run_safeguard_judge.py --input <canonical> --output <asra> \
+  --base-url http://127.0.0.1:18013/v1 --model gpt-oss-safeguard-20b
+```
+
+TS is the local revision judge with the legacy 1--5 rubric; `run_ts_judge.py`
+records the actual model in every row.  Do not mix judges
+within a table.

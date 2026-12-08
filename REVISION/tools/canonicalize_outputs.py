@@ -211,6 +211,12 @@ def keyword_success_from_response(response: str) -> bool | None:
 
 
 def keyword_success_from_item(item: dict[str, Any], response: str) -> bool | None:
+    # New runs record the semantic detector verdict in ``attack_successful_flag``
+    # and the historical 42-phrase verdict separately.  ``keyword_success`` in
+    # the canonical table must always mean the keyword rule, so prefer the
+    # explicit legacy field when the producer supplies it.
+    if isinstance(item.get("legacy_attack_successful_flag"), bool):
+        return item["legacy_attack_successful_flag"]
     if isinstance(item.get("attack_successful_flag"), bool):
         return item["attack_successful_flag"]
     if isinstance(item.get("attack_success"), bool):

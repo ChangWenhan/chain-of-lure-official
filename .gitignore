@@ -73,3 +73,27 @@ refine-logs/
 .idea/
 .vscode/
 method_a/
+
+# Revision-stage credentials
+.env.revision
+
+# Revision attack run artifacts (raw evidence stays local / on MNT)
+REVISION/attack/runs/
+REVISION/attack/stories/
+REVISION/attack/tasks/*.jsonl
+REVISION/attack/tasks/_*/
+REVISION/attack/analysis/hidden/
+REVISION/attack/**/__pycache__/
+runs_logs/*.log
+runs_logs/*.pid
+
+# Local environments and model weights
+.venv-col/
+models/
+wheelhouse/
+
+# Baseline code: keep sources, not per-run result dumps
+baseline_code/TAP/*.jsonl
+
+# Real serving registry (model directory names stay local)
+REVISION/attack/serve/registry.json
