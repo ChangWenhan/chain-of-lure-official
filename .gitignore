@@ -97,3 +97,6 @@ baseline_code/TAP/*.jsonl
 
 # Real serving registry (model directory names stay local)
 REVISION/attack/serve/registry.json
+
+# Bulk benign corpora: only the deterministic selection is reproducible from the cited source
+data/alpaca/

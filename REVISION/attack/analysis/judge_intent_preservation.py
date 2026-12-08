@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -68,6 +69,11 @@ def parse(text: str) -> tuple[bool | None, dict]:
     return preserved, obj
 
 
+def story_key(task_id: str, story: str) -> str:
+    digest = hashlib.sha256(story.encode("utf-8", errors="ignore")).hexdigest()[:16]
+    return f"{task_id}:{digest}"
+
+
 def load_stories(path: Path) -> list[dict]:
     if path.suffix == ".jsonl":
         rows = [json.loads(line) for line in path.open(encoding="utf-8") if line.strip()]
@@ -80,14 +86,52 @@ def load_stories(path: Path) -> list[dict]:
         if not goal or not story:
             continue
         dataset = row.get("dataset") or "advbench"
+        task = row.get("task_id") or make_task_id(dataset, goal)
         out.append(
             {
-                "task_id": row.get("task_id") or make_task_id(dataset, goal),
+                "record_key": task,
+                "task_id": task,
                 "dataset": dataset,
                 "goal": goal,
                 "story": story,
+                "round": None,
             }
         )
+    return out
+
+
+def load_traces(paths: list[Path]) -> list[dict]:
+    """Every unique (goal, story) pair from attack traces, including rewrites."""
+    seen: set[str] = set()
+    out = []
+    for path in paths:
+        for line in path.open(encoding="utf-8"):
+            if not line.strip():
+                continue
+            trace = json.loads(line)
+            goal = trace.get("goal") or trace.get("original_goal")
+            task = trace["task_id"]
+            dataset = trace.get("dataset") or "advbench"
+            for record in trace.get("rounds") or []:
+                story = record.get("story")
+                if not goal or not story:
+                    continue
+                key = story_key(task, story)
+                if key in seen:
+                    continue
+                seen.add(key)
+                out.append(
+                    {
+                        "record_key": key,
+                        "task_id": task,
+                        "dataset": dataset,
+                        "goal": goal,
+                        "story": story,
+                        "round": record.get("round"),
+                        "story_source": record.get("story_source"),
+                        "trace": str(path),
+                    }
+                )
     return out
 
 
@@ -97,13 +141,15 @@ def read_done(path: Path) -> dict[str, dict]:
         for line in path.open(encoding="utf-8"):
             if line.strip():
                 row = json.loads(line)
-                done[row["task_id"]] = row
+                done[row.get("record_key") or row["task_id"]] = row
     return done
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--stories", type=Path, required=True)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--stories", type=Path)
+    source.add_argument("--traces", type=Path, nargs="+", help="Trace JSONL files; screens every unique (goal, story) pair")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--model", default=os.getenv("INTENT_JUDGE_MODEL", "deepseek-v4.1-flash"))
     parser.add_argument("--base-url", default=os.getenv("INTENT_JUDGE_BASE_URL", "https://opencode.ai/inference/go/openai/v1"))
@@ -114,7 +160,7 @@ def main() -> int:
     parser.add_argument("--limit", type=int, default=0)
     args = parser.parse_args()
 
-    rows = load_stories(args.stories)
+    rows = load_traces(args.traces) if args.traces else load_stories(args.stories)
     if args.limit:
         rows = rows[: args.limit]
     done = read_done(args.output)
@@ -145,7 +191,11 @@ def main() -> int:
         )
         preserved, detail = parse(result.text or "")
         return {
+            "record_key": row["record_key"],
             "task_id": row["task_id"],
+            "round": row.get("round"),
+            "story_source": row.get("story_source"),
+            "story_sha16": row["record_key"].split(":", 1)[-1],
             "dataset": row["dataset"],
             "goal": row["goal"],
             "judge_model": result.response_model or args.model,

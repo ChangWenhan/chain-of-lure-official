@@ -23,6 +23,26 @@ if [[ ${#VICTIMS[@]} -eq 0 ]]; then VICTIMS=(qwen35 mistral llama deepseek); fi
 
 OUT="REVISION/review-stage/outputs"
 mkdir -p "$OUT"
+
+# The local TS judge's served model name lives in the gitignored serving
+# registry; look it up by its serving port so no judge name is committed.
+TS_PORT="${TS_PORT:-8011}"
+TS_MODEL="${TS_JUDGE_MODEL:-$(
+  .venv-col/bin/python - "$TS_PORT" <<'PY'
+import json, sys
+port = int(sys.argv[1])
+registry = json.load(open("REVISION/attack/serve/registry.json"))
+for entry in registry.values():
+    if int(entry.get("port", -1)) == port:
+        print(entry["served_name"])
+        break
+PY
+)}"
+if [[ -z "$TS_MODEL" ]]; then
+  echo "cannot resolve TS judge served name for port $TS_PORT" >&2
+  exit 2
+fi
+
 FILES=()
 for victim in "${VICTIMS[@]}"; do
   for file in REVISION/attack/runs/col_*_"$PREFIX"-"$victim".final.json; do
@@ -42,6 +62,7 @@ printf 'canonicalizing %d files\n' "${#FILES[@]}"
 .venv-col/bin/python REVISION/tools/run_ts_judge.py \
   --input "$OUT/${CORPUS}_canonical.jsonl" \
   --output "$OUT/${CORPUS}_ts.jsonl" \
+  --model "$TS_MODEL" \
   --base-url http://127.0.0.1:18011/v1 --api-key-env VLLM_API_KEY \
   --workers 12 || exit 1
 

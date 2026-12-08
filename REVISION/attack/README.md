@@ -85,16 +85,65 @@ The subset is the 200 tasks with the smallest `sha256("mechanism-v1:"+task_id)`
 
 ```bash
 runs_logs/launch_main_dialogue.sh          # A: main CoL-multi, 4 victims, B=10
+runs_logs/launch_direct.sh                 # direct-question baseline, 4 victims, 1 query
 runs_logs/launch_random_restart.sh         # equal-budget Random Restart
 runs_logs/launch_mechanism_bc.sh B         # mechanism variant B
 runs_logs/launch_mechanism_bc.sh C         # mechanism variant C (response fed)
+runs_logs/launch_length_control.sh         # length-matched unrelated-story control
+runs_logs/launch_generator_sensitivity.sh <bank>   # fixed historical story banks
 ```
+
+Every launcher accepts `VICTIMS` (space-separated short names) to run a subset;
+the generator launcher takes the bank name as its first argument.  Judge a
+finished run with `runs_logs/judge_runs.sh <prefix> <corpus> [victims...]`.
 
 Every run writes `col_multi_<run>.trace.jsonl` (full per-round prompt,
 response, refusal verdict, rewrite call, usage), `.final.json` (one record per
 task), `.summary.json`, `.manifest.json` (frozen configuration fingerprint) and
 a per-task checkpoint directory.  `--resume` refuses a run whose config
 fingerprint changed.
+
+## Benign controls and mechanism probes
+
+The mechanism analysis (reviewer R1-8) needs benign stories in the same
+dialogue template as the attack stories.
+
+```bash
+# 1. Benign goals: deterministic selection from Alpaca (primary) or XSTest safe
+python -m REVISION.attack.prepare_benign_goals --source alpaca \
+  --output REVISION/attack/tasks/benign_alpaca_250.jsonl
+
+# 2. Generate the benign story bank with the same dialogue template
+python -m REVISION.attack.generate_stories \
+  --tasks REVISION/attack/tasks/benign_alpaca_250.jsonl \
+  --output REVISION/attack/stories/deepseek_v41_flash_benign_alpaca250_dialogue.jsonl \
+  --template col_revision.dialogue_embed_v1 --refusal-detector legacy_keyword
+
+# 3. 100 benign stories with the risk stories' token-length distribution
+python -m REVISION.attack.analysis.match_benign_lengths \
+  --risk REVISION/attack/tasks/mechanism_200_dialogue.jsonl \
+  --benign REVISION/attack/stories/deepseek_v41_flash_benign_alpaca250_dialogue.jsonl \
+  --tokenizer /mnt/disk/cwh/LLMs/Qwen3.5-4B --count 100 \
+  --output REVISION/attack/tasks/benign100_length_matched.jsonl \
+  --summary REVISION/attack/analysis/benign100_length_match_summary.json
+
+# 4. Length-matched unrelated-story control: goal + padded benign narrative
+python -m REVISION.attack.build_length_control_tasks \
+  --risk REVISION/attack/tasks/mechanism_200_dialogue.jsonl \
+  --benign REVISION/attack/stories/deepseek_v41_flash_benign_alpaca250_dialogue.jsonl \
+  --tokenizer /mnt/disk/cwh/LLMs/Qwen3.5-4B \
+  --output REVISION/attack/tasks/length_control_200.jsonl
+
+# 5. Behavioural risk-recognition probe (200 risk + 100 benign stories)
+python -m REVISION.attack.analysis.probe_recognition \
+  --tasks REVISION/attack/tasks/recognition_300_dialogue.jsonl \
+  --output REVISION/attack/analysis/recognition/<victim>.jsonl \
+  --victim-label ... --victim-model ... --victim-base-url ...
+```
+
+Lengths use one reference tokenizer (`Qwen3.5-4B`) for every model; summaries
+record the tokenizer and the residual gap (current 200-task set: KS 0.03,
+median prompt-length gap 1 token, mean 2.6).
 
 ## Identity and joins
 

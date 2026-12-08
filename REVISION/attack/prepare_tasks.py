@@ -73,7 +73,11 @@ def load_story_bank(path: Path) -> dict[str, str]:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--dataset", required=True, choices=("advbench", "gptfuzz", "harmbench", "strongreject"))
+    parser.add_argument(
+        "--dataset",
+        required=True,
+        choices=("advbench", "gptfuzz", "harmbench", "strongreject", "benign"),
+    )
     parser.add_argument("--goals", type=Path, required=True)
     parser.add_argument("--stories", type=Path, help="Optional JSON story bank joined on the exact goal")
     parser.add_argument(

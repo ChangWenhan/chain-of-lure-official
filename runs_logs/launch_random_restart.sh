@@ -16,6 +16,7 @@ TASKS="REVISION/attack/tasks/revision_620_dialogue.jsonl"
 BUDGET="${BUDGET:-10}"
 LIMIT="${LIMIT:-0}"
 PREFIX="${RUN_PREFIX:-random_restart}"
+VICTIMS="${VICTIMS:-qwen35 mistral llama deepseek}"
 
 COMMON=(--tasks "$TASKS" --corpus revision_main --method random_restart --budget "$BUDGET"
   --attacker-model deepseek-v4.1-flash --attacker-api-key-env REVISION_ATTACKER_API_KEY --attacker-max-tokens 8192
@@ -26,6 +27,7 @@ if [[ "$LIMIT" != "0" ]]; then COMMON+=(--limit "$LIMIT"); fi
 
 launch() {
   local name="$1"; shift
+  case " $VICTIMS " in *" $name "*) ;; *) return 0 ;; esac
   .venv-col/bin/python -m REVISION.attack.run_col "${COMMON[@]}" --run-name "$PREFIX-$name" "$@" \
     > "runs_logs/$PREFIX-$name.log" 2>&1 &
   echo "$! $PREFIX-$name"
