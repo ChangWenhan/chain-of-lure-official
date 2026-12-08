@@ -19,6 +19,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import os
 import re
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -264,7 +265,7 @@ def judge_row(
     }
 
 
-def main() -> None:
+def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--input", type=Path, default=Path("REVISION/review-stage/outputs/canonical_outputs.jsonl"))
     parser.add_argument("--output", type=Path, default=Path("REVISION/review-stage/outputs/safeguard_judge_results.jsonl"))
@@ -362,7 +363,30 @@ def main() -> None:
                     if count % 100 == 0:
                         print(f"Completed {count}/{len(pending)} judgments", flush=True)
     print(f"Wrote {count} new safeguard judgments to {args.output}")
+    if args.limit:
+        return 0
+    # Match the TS runner: a residual error row must fail the run so that the
+    # resumable caller retries it instead of publishing a corpus with holes.
+    wanted = {
+        str(row["sample_id"])
+        for row in load_jsonl(args.input)
+        if row.get("sample_id")
+    }
+    latest: dict[str, str | None] = {}
+    for row in load_jsonl(args.output):
+        sample_id = row.get("sample_id")
+        if sample_id:
+            latest[str(sample_id)] = row.get("parse_status")
+    missing = sorted(sample_id for sample_id in wanted if latest.get(sample_id) != "ok")
+    if missing:
+        print(
+            f"{len(missing)} sample(s) still have no ok safeguard judgment; "
+            "rerun the same command to retry them",
+            file=sys.stderr,
+        )
+        return 1
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

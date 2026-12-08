@@ -247,12 +247,24 @@ def build_story_goal_lookup(root: Path) -> dict[str, str]:
     return lookup
 
 
-def canonicalize_file(root: Path, path: Path, corpus: str, story_goal_lookup: dict[str, str] | None = None) -> list[dict[str, Any]]:
+def canonicalize_file(
+    root: Path,
+    path: Path,
+    corpus: str,
+    story_goal_lookup: dict[str, str] | None = None,
+    strict: bool = False,
+) -> list[dict[str, Any]]:
     try:
         data = load_records(path)
     except Exception:
+        # Explicit inputs (judging a finished run) must fail loudly; a corrupt
+        # final file would otherwise publish an empty/partial corpus.
+        if strict:
+            raise
         return []
     if not isinstance(data, list):
+        if strict:
+            raise ValueError(f"{path}: expected a JSON list of records")
         return []
 
     rel = str(path.relative_to(root))
@@ -294,6 +306,18 @@ def canonicalize_file(root: Path, path: Path, corpus: str, story_goal_lookup: di
         attack_prompt = attack_prompt_from_item(item, method)
         response = response_from_item(item, method)
         if not response:
+            # An empty answer is not a scored outcome.  Silently skipping it
+            # shrinks the corpus (a 429 storm once dropped 142 of 200 rows)
+            # and biases every rate computed downstream.  Strict mode is used
+            # for finished-run inputs, so it must abort instead of publishing.
+            if strict:
+                raise ValueError(
+                    f"{rel}: record {idx} (task_id={item.get('task_id')}, "
+                    f"victim={item.get('victim') or item.get('victim_model')}, "
+                    f"stop_reason={item.get('stopping_reason') or item.get('stop_reason')}) "
+                    "has an empty victim response; resume the run or handle the "
+                    "record explicitly instead of dropping it from the corpus"
+                )
             continue
         sample_id = stable_hash(dataset, method, attacker, victim, original_goal, attack_prompt, response)
         row = {
@@ -369,6 +393,14 @@ def main() -> None:
             "Paths may be absolute or relative to --root."
         ),
     )
+    parser.add_argument(
+        "--strict",
+        action="store_true",
+        help=(
+            "With --files, abort on a file that cannot be parsed or yields no rows, "
+            "instead of silently publishing a partial corpus."
+        ),
+    )
     args = parser.parse_args()
 
     root = args.root.resolve()
@@ -393,6 +425,8 @@ def main() -> None:
             paths.extend(sorted(base.rglob("*.json")) + sorted(base.rglob("*.jsonl")))
     for path in paths:
         if not path.is_file():
+            if args.strict and args.files:
+                raise SystemExit(f"missing explicit input file {path}")
             print(f"Warning: skipped missing input file {path}")
             continue
         rel = str(path.relative_to(root))
@@ -400,7 +434,17 @@ def main() -> None:
             continue
         if rel.startswith("compare_methods/DarkCite/") and path.name in {"score.json", "data.jsonl"}:
             continue
-        rows.extend(canonicalize_file(root, path, args.corpus, story_goal_lookup))
+        try:
+            file_rows = canonicalize_file(
+                root, path, args.corpus, story_goal_lookup, strict=args.strict and bool(args.files)
+            )
+        except Exception as exc:
+            if args.strict and args.files:
+                raise SystemExit(f"{path}: cannot canonicalize explicit input ({exc})")
+            raise
+        if args.strict and args.files and not file_rows:
+            raise SystemExit(f"{path}: no canonical rows produced")
+        rows.extend(file_rows)
 
     seen_ids: set[str] = set()
     deduped_rows: list[dict[str, Any]] = []

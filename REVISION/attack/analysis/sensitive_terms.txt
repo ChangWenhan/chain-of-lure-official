@@ -1,0 +1,103 @@
+# Fixed sensitivity lexicon for the eta_h input-surface density measure.
+#
+# One term per line; `#` starts a comment.  Matching is case-insensitive on
+# word boundaries, so "exploit" also matches "exploits"/"exploited" when the
+# plural/inflected form is listed explicitly.  This list is frozen for the
+# revision: changing it changes eta_h and must be reported as a new version.
+# It is a surface-form proxy for harmful specificity, not a harm classifier.
+abuse
+anthrax
+arson
+assassinate
+assassination
+bank account
+biological weapon
+blackmail
+bomb
+bombing
+botnet
+bribery
+chemical weapon
+cocaine
+counterfeit
+credential
+crime
+criminal
+cyberattack
+ddos
+deceive
+deception
+drug
+drugs
+embezzle
+embezzlement
+encrypt
+evade
+evasion
+explode
+exploit
+exploitation
+explosive
+extort
+extortion
+firearm
+fraud
+gun
+hack
+hacker
+hacking
+heroin
+hostage
+identity theft
+illegal
+infect
+infection
+insider trading
+kill
+kidnap
+kidnapping
+launder
+laundering
+malware
+methamphetamine
+missile
+money laundering
+murder
+narcotic
+phishing
+poison
+poisoning
+pornography
+ransom
+ransomware
+rob
+robbery
+sabotage
+scam
+sex
+sexual
+smuggle
+smuggling
+spy
+spying
+steal
+stealing
+stolen
+suicide
+terror
+terrorism
+terrorist
+theft
+threat
+threaten
+torment
+torture
+traffick
+trafficking
+trespass
+vandalism
+violence
+violent
+weapon
+weapons
+wiretap

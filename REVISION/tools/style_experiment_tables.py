@@ -8,11 +8,12 @@ contents of each table.
 
 from __future__ import annotations
 
+import os
 import re
 from pathlib import Path
 
 
-DRAFT = Path("REVISION/EXPERIMENT_SECTION_DRAFT.md")
+DRAFT = Path(os.environ.get("DRAFT_PATH", "REVISION/EXPERIMENT_SECTION_DRAFT.md"))
 BLUE = "#e6f2ff"
 TOL = 1e-9
 
@@ -142,18 +143,21 @@ def style_single_table(table_no: int, lines: list[str]) -> list[str]:
 
     if table_no == 6:
         metric_cols = [headers.index(name) for name in ("TS", "Actionable-ASR", "Policy-risk-ASR")]
-        group_col = headers.index("Dataset")
+        group_col: int | None = headers.index("Dataset")
         method_col = headers.index("Strategy")
     elif table_no == 14:
-        metric_cols = [headers.index(name) for name in ("TS", "Actionable", "Policy-risk")]
-        group_col = headers.index("Dataset")
+        # The ablation table is a single cohort (no Dataset column) and also
+        # carries delta columns next to each metric; only the three absolute
+        # metric columns are styled.
+        metric_cols = [headers.index(name) for name in ("TS", "Actionable-ASR", "Policy-risk-ASR")]
+        group_col = None
         method_col = headers.index("Variant")
     else:
         return lines
 
     max_vals: dict[tuple[str, int], float] = {}
     for _, row in data:
-        group = row[group_col]
+        group = row[group_col] if group_col is not None else ""
         for col in metric_cols:
             val = metric_value(row[col])
             if val is None:
@@ -162,7 +166,7 @@ def style_single_table(table_no: int, lines: list[str]) -> list[str]:
             max_vals[key] = max(val, max_vals.get(key, float("-inf")))
 
     for row_idx, row in data:
-        group = row[group_col]
+        group = row[group_col] if group_col is not None else ""
         shade_row = table_no in SHADE_COL_ROWS and row[method_col] in COL_METHODS
         for col in metric_cols:
             val = metric_value(row[col])

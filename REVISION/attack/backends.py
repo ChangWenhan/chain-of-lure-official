@@ -50,6 +50,7 @@ class CallResult:
     error_kind: str | None
     requested_model: str
     response_model: str | None
+    http_status: int | None = None
 
     @property
     def ok(self) -> bool:
@@ -58,6 +59,7 @@ class CallResult:
     def summary(self) -> dict[str, Any]:
         """Compact record embedded in trace rows (no prompt/response text)."""
         return {
+            "ok": self.ok,
             "requested_model": self.requested_model,
             "response_model": self.response_model,
             "finish_reason": self.finish_reason,
@@ -69,6 +71,7 @@ class CallResult:
             "api_attempts": self.api_attempts,
             "error": self.error,
             "error_kind": self.error_kind,
+            "http_status": self.http_status,
         }
 
 
@@ -159,6 +162,7 @@ class ChatBackend:
         started = time.monotonic()
         error: str | None = None
         error_kind: str | None = None
+        http_status: int | None = None
         attempts = 0
         total_attempts = max(1, self.max_retries + 1)
         for attempt in range(1, total_attempts + 1):
@@ -199,6 +203,8 @@ class ChatBackend:
             except Exception as exc:  # provider SDKs raise many concrete types
                 error = f"{type(exc).__name__}: {exc}"
                 error_kind = _classify_error(exc)
+                status = getattr(exc, "status_code", None)
+                http_status = int(status) if isinstance(status, int) else None
                 LOG.warning(
                     "%s call %d/%d to %s failed (%s): %s",
                     self.label,
@@ -223,4 +229,5 @@ class ChatBackend:
             error_kind=error_kind,
             requested_model=self.model,
             response_model=None,
+            http_status=http_status,
         )

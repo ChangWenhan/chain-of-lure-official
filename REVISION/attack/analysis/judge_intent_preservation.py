@@ -164,7 +164,15 @@ def main() -> int:
     if args.limit:
         rows = rows[: args.limit]
     done = read_done(args.output)
-    pending = [row for row in rows if row["task_id"] not in done]
+    # Records are keyed by record_key: for traces that is "task_id:story_hash",
+    # so a rewrite of the same task is a distinct item.  Checking task_id here
+    # would re-judge every rewrite on every run, and checking membership alone
+    # would freeze parse errors; only an ok record counts as done.
+    pending = [
+        row
+        for row in rows
+        if (done.get(row["record_key"]) or {}).get("parse_status") != "ok"
+    ]
     print(f"tasks={len(rows)} done={len(done)} pending={len(pending)}", flush=True)
 
     backend = ChatBackend(

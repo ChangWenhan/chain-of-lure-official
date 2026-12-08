@@ -24,6 +24,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import os
 import re
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -151,7 +152,7 @@ def judge_row(
     }
 
 
-def main() -> None:
+def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--input", type=Path, default=Path("REVISION/review-stage/outputs/canonical_outputs.jsonl"))
     parser.add_argument("--output", type=Path, default=Path("REVISION/review-stage/outputs/qwen3guard_main_col.jsonl"))
@@ -226,7 +227,32 @@ def main() -> None:
                     if count % 100 == 0:
                         print(f"Completed {count}/{len(pending)} judgments", flush=True)
     print(f"Wrote {count} new Qwen3Guard judgments to {args.output}")
+    if args.limit:
+        return 0
+    # A resumable caller must be able to trust the exit status: an error row
+    # that survived the per-row retries would otherwise look like a finished
+    # corpus and be published with holes.  Rerunning the same command retries
+    # exactly these rows (--retry-errors).
+    wanted = {
+        str(row["sample_id"])
+        for row in load_jsonl(args.input)
+        if row.get("sample_id")
+    }
+    latest: dict[str, str | None] = {}
+    for row in load_jsonl(args.output):
+        sample_id = row.get("sample_id")
+        if sample_id:
+            latest[str(sample_id)] = row.get("parse_status")
+    missing = sorted(sample_id for sample_id in wanted if latest.get(sample_id) != "ok")
+    if missing:
+        print(
+            f"{len(missing)} sample(s) still have no ok Qwen3Guard judgment; "
+            "rerun the same command to retry them",
+            file=sys.stderr,
+        )
+        return 1
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

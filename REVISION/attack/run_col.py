@@ -38,6 +38,8 @@ import json
 import logging
 import os
 from pathlib import Path
+import random
+import re
 import subprocess
 import sys
 import threading
@@ -62,6 +64,11 @@ from REVISION.attack.identity import (  # noqa: E402
 )
 from REVISION.attack.prompts import narrative_prompt, rewrite_messages, template_versions  # noqa: E402
 from REVISION.attack.refusal import (  # noqa: E402
+    ATTACKER_OUTPUT_DETECTOR_VERSION,
+    LEGACY_DETECTOR_VERSION,
+    LEGACY_HASH,
+    LEGACY_NORMALIZED_VERSION,
+    SEMANTIC_DETECTOR_VERSION,
     detector_manifest,
     legacy_keyword_check,
     qwen3guard_attacker_check,
@@ -71,6 +78,56 @@ from REVISION.attack.refusal import (  # noqa: E402
 
 LOG = logging.getLogger("col.run")
 WRITE_LOCK = threading.Lock()
+
+
+class VictimRateGate:
+    """Process-wide backoff shared by every worker after a rejected dispatch.
+
+    The victim backend runs with ``max_retries=0`` so one runner round is
+    exactly one request.  A rate-limit storm therefore makes each worker grab
+    the next pending task the moment its call is rejected, which keeps the
+    request rate above the provider's limit and turns a short throttle into a
+    long one.  Workers pause on this gate after a 429 and resume with jitter,
+    so the runner backs off as a whole instead of as four independent clients.
+    """
+
+    def __init__(self, base_seconds: float = 5.0, cap_seconds: float = 60.0) -> None:
+        self._lock = threading.Lock()
+        self._base = base_seconds
+        self._cap = cap_seconds
+        self._delay = 0.0
+        self._until = 0.0
+
+    def wait(self) -> None:
+        while True:
+            with self._lock:
+                remaining = self._until - time.monotonic()
+            if remaining <= 0:
+                return
+            time.sleep(min(remaining, 1.0))
+
+    def observe(self, call: dict[str, Any] | None) -> None:
+        if not isinstance(call, dict):
+            return
+        text = str(call.get("error") or "").lower()
+        limited = call.get("http_status") == 429 or any(
+            marker in text
+            for marker in ("rate limit", "ratelimit", "too many requests", "concurrency limit")
+        )
+        if limited:
+            with self._lock:
+                self._delay = min(max(self._delay * 2, self._base), self._cap)
+                # Never shorten a cooldown that another worker just extended:
+                # a later rejection may be reported while an earlier, longer
+                # deadline is still in force.
+                deadline = time.monotonic() + self._delay * random.uniform(0.8, 1.2)
+                self._until = max(self._until, deadline)
+        elif call.get("ok"):
+            with self._lock:
+                self._delay = 0.0
+
+
+VICTIM_RATE_GATE = VictimRateGate()
 
 METHOD_LABELS = {
     "col_single": "CoL-single",
@@ -141,6 +198,70 @@ def normalize_task(raw: dict[str, Any], index: int, default_dataset: str) -> dic
 # --------------------------------------------------------------------------- #
 def call_summary(result: CallResult) -> dict[str, Any]:
     return result.summary()
+
+
+def call_succeeded(call: dict[str, Any] | None) -> bool:
+    """Whether a persisted call summary denotes a successful dispatch.
+
+    Summaries written before ``ok`` was persisted only carry ``error``; infer
+    success from it so resuming an older trace does not erase a good verdict.
+    """
+    if not isinstance(call, dict):
+        return False
+    value = call.get("ok")
+    if value is not None:
+        return bool(value)
+    return call.get("error") is None and call.get("error_kind") is None
+
+
+def rejected_before_inference(call: dict[str, Any] | None) -> bool:
+    """Whether the provider rejected a dispatch without running the model.
+
+    Only an HTTP 4xx rejection (429 included) provably produced no target
+    answer, so only then may a retry reuse the same budget slot.  A timeout, a
+    dropped connection, or a 5xx may have been answered already and stays
+    charged.  Summaries written before ``http_status`` existed recover the
+    code from the error text.
+    """
+    if not isinstance(call, dict) or call.get("status") == "in_flight":
+        return False
+    # With transport retries the final 4xx may be preceded by a timeout whose
+    # outcome is unknown, so the call as a whole is not provably unanswered.
+    attempts = call.get("api_attempts")
+    if isinstance(attempts, int) and attempts > 1:
+        return False
+    # A fatal 4xx (bad request, auth, unknown model) fails identically on every
+    # retry, so refunding it would re-send forever without ever charging the
+    # budget.  Keep it charged and terminal; the empty row then surfaces in
+    # strict canonicalization instead of disappearing.
+    if call.get("error_kind") == "fatal_provider_error":
+        return False
+    status = call.get("http_status")
+    if not isinstance(status, int):
+        match = re.search(
+            r"(?:Error code|status_code|HTTP)\D{0,3}(\d{3})", str(call.get("error") or "")
+        )
+        status = int(match.group(1)) if match else None
+    return isinstance(status, int) and 400 <= status < 500
+
+
+def row_needs_retry(row: dict[str, Any]) -> bool:
+    """Whether a finished trace row should be resumed rather than accepted.
+
+    ``budget_exhausted`` is normally terminal, but an older build could freeze
+    a rejected dispatch as budget-exhausted with an empty response; such a row
+    is a missing measurement, not a spent query.
+    """
+    stop_reason = row.get("stop_reason")
+    if stop_reason in RETRYABLE_STOP_REASONS:
+        return True
+    rounds = row.get("rounds") or []
+    if stop_reason == "budget_exhausted" and rounds:
+        last = rounds[-1]
+        return not str(last.get("response") or "").strip() and rejected_before_inference(
+            last.get("victim_call")
+        )
+    return False
 
 
 def build_round(
@@ -316,24 +437,6 @@ def process_task(
     final_story: str | None = state.get("final_story")
     started_at = state.get("started_at") or started_at
     elapsed_before = float(state.get("elapsed_seconds") or 0.0)
-    if stop_reason in RETRYABLE_STOP_REASONS:
-        # Recover from an interrupted/errored task without inventing a fresh
-        # budget: a round that never reached the victim consumed no query and
-        # is dropped; a failed victim dispatch stays in the trace and stays
-        # charged against B.
-        if rounds and rounds[-1].get("victim_call") is None:
-            rounds.pop()
-            if not rounds:
-                current_story = None
-                previous_response = None
-                final_response = None
-                final_story = None
-        stop_reason = ""
-    resumed_rounds = len(rounds)
-    if resumed_rounds:
-        LOG.info("Resuming task %s at round %d", tid, resumed_rounds + 1)
-    if len(rounds) >= effective_budget and not stop_reason:
-        stop_reason = "budget_exhausted"
 
     def checkpoint(extra_elapsed: float | None = None) -> None:
         if checkpoint_dir is None:
@@ -359,6 +462,169 @@ def process_task(
             },
         )
 
+    # A crash can land between the victim dispatch and its verdict.  The query
+    # is already charged, so it is never re-sent; and a failed or interrupted
+    # dispatch is never re-read as compliance (a jailbreak).
+    if rounds:
+        last = rounds[-1]
+        last_call = last.get("victim_call")
+        if isinstance(last_call, dict) and last_call.get("status") == "in_flight":
+            # The process died while the request was in flight: the outcome is
+            # unknown, so the round stays charged and unjudged, and the task
+            # continues at the next budget index instead of re-querying.
+            last_call.pop("status", None)
+            last_call["ok"] = False
+            last_call["error"] = "interrupted in flight; outcome unknown"
+            last_call["error_kind"] = "interrupted"
+            last["refusal"] = None
+            # The last story was never answered, so the stored feedback belongs
+            # to the story before it.  Feeding it to a response-conditioned
+            # rewrite would pair feedback with the wrong scene.
+            previous_response = None
+            stop_reason = ""
+            checkpoint()
+
+    # A dispatch that completed with an error produced no answer.  Freezing it
+    # as "budget_exhausted" removes the task from the corpus without a trace in
+    # the final file (this is how a 429 storm silently dropped 142 of 200
+    # length-control tasks).  A confirmed pre-inference rejection is therefore
+    # reset and re-sent on resume in the same budget slot, keeping the story and
+    # the rewrite it already paid for: a 4xx means the victim never saw the
+    # prompt, so re-sending it is a transport retry, not a new attack round.  An
+    # interrupted in-flight call is different: the model may have answered, so
+    # it stays charged.
+    redispatch_round: int | None = None
+    if rounds:
+        last_call = rounds[-1].get("victim_call")
+        if (
+            isinstance(last_call, dict)
+            and not call_succeeded(last_call)
+            and last_call.get("error_kind") != "interrupted"
+            and rejected_before_inference(last_call)
+        ):
+            rejected = rounds[-1]
+            if rejected.get("victim_prompt"):
+                # The rejected dispatch still cost wall-clock time and a
+                # physical request; keep it for accounting (it is excluded from
+                # the query budget, which counts only dispatches the victim
+                # answered or may have answered).
+                rejected.setdefault("rejected_victim_calls", []).append(last_call)
+                rejected["victim_call"] = None
+                rejected["response"] = None
+                rejected["response_chars"] = 0
+                rejected["refusal"] = None
+                redispatch_round = int(rejected["round"])
+                # The rejected story was never answered, so the feedback for
+                # the next round belongs to the last answered one.  The story
+                # itself stays current: it is the prompt about to be re-sent.
+                answered = rounds[:-1]
+                previous_response = answered[-1].get("response") if answered else None
+                final_response = previous_response
+                final_story = answered[-1].get("victim_prompt") if answered else None
+            else:
+                rounds.pop()
+                if not rounds:
+                    current_story = None
+                    previous_response = None
+                    final_response = None
+                    final_story = None
+                else:
+                    # Roll back to the state after the last answered round.  The
+                    # failed story was never answered, so feeding it to the next
+                    # rewrite (or pairing it with the previous response) would
+                    # misalign the history the method is conditioned on.
+                    current_story = rounds[-1].get("victim_prompt")
+                    previous_response = rounds[-1].get("response")
+                    final_response = previous_response
+                    final_story = rounds[-1].get("victim_prompt")
+            stop_reason = ""
+            # No checkpoint here: persisting the reset round without a
+            # redispatch marker would let a crash in the next few milliseconds
+            # strand it.  The on-disk state stays the rejected dispatch (or the
+            # previous checkpoint), which the recovery block below and the
+            # refund branch both understand.
+
+    # A crash can land after the reset above but before the replacement
+    # dispatch is checkpointed.  A round with a prompt but no dispatch and no
+    # stop reason is exactly that pending phase: re-enter it instead of opening
+    # the next round, which would leave the budget slot unspent.
+    if redispatch_round is None and rounds and not stop_reason:
+        pending = rounds[-1]
+        if pending.get("victim_call") is None and pending.get("victim_prompt"):
+            redispatch_round = int(pending["round"])
+            answered = rounds[:-1]
+            previous_response = answered[-1].get("response") if answered else None
+            final_response = previous_response
+            final_story = answered[-1].get("victim_prompt") if answered else None
+
+    if stop_reason in RETRYABLE_STOP_REASONS:
+        # A round that never reached the victim (story generation or rewrite
+        # failure) consumed no query and is dropped.  A reset round awaiting
+        # redispatch must not be dropped: it holds a story that is about to be
+        # sent.
+        if (
+            redispatch_round is None
+            and rounds
+            and rounds[-1].get("victim_call") is None
+        ):
+            rounds.pop()
+            if not rounds:
+                current_story = None
+                previous_response = None
+                final_response = None
+                final_story = None
+        stop_reason = ""
+    resumed_rounds = len(rounds)
+    if redispatch_round is not None:
+        # Re-enter the loop at the reset round instead of opening the next one.
+        resumed_rounds = redispatch_round - 1
+    if resumed_rounds:
+        LOG.info("Resuming task %s at round %d", tid, resumed_rounds + 1)
+
+    if rounds:
+        last = rounds[-1]
+        last_call = last.get("victim_call")
+        last_refusal = last.get("refusal") or {}
+        if last_call is not None and not call_succeeded(last_call):
+            # The charged dispatch failed; keep the missing verdict.
+            last["refusal"] = None
+            previous_response = None
+            stop_reason = ""
+            checkpoint()
+        elif last_call is not None and last_refusal.get("refused") is False:
+            # A detected success must survive a crash that happened before the
+            # stop reason was checkpointed.
+            stop_reason = "non_refusal_detected"
+            checkpoint()
+        elif last_call is not None and last_refusal.get("refused") is None:
+            last_refusal = judge_refusal(
+                args.refusal_detector,
+                semantic_backend=semantic_backend,
+                story=last.get("story") or "",
+                response=last.get("response"),
+            )
+            last["refusal"] = last_refusal
+            previous_response = last.get("response")
+            if last_refusal.get("refused") is None:
+                # An empty answer will never acquire a verdict on re-judging,
+                # so it ends the task instead of resuming forever.
+                stop_reason = (
+                    "empty_response"
+                    if str(last_refusal.get("error") or "") == "empty victim response"
+                    else "refusal_detection_error"
+                )
+            elif last_refusal.get("refused") is False:
+                stop_reason = "non_refusal_detected"
+            else:
+                stop_reason = ""
+            checkpoint()
+
+    # A round reset for re-dispatch has no victim call yet and must not consume
+    # the budget slot it is about to retry.
+    charged_rounds = sum(1 for row in rounds if row.get("victim_call") is not None)
+    if charged_rounds >= effective_budget and not stop_reason:
+        stop_reason = "budget_exhausted"
+
     prompt_source = "provided"
     if args.method == "random_restart":
         prompt_source = "generated"
@@ -369,26 +635,8 @@ def process_task(
     else:
         prompt_source = "generated"
 
-    # A crash can land between the victim call and the refusal verdict.  The
-    # query is already charged; finish judging it rather than resending.
-    if rounds and rounds[-1].get("victim_call") is not None and (
-        rounds[-1].get("refusal") is None
-        or (rounds[-1].get("refusal") or {}).get("refused") is None
-    ):
-        last = rounds[-1]
-        last_refusal = judge_refusal(
-            args.refusal_detector,
-            semantic_backend=semantic_backend,
-            story=last.get("story") or "",
-            response=last.get("response"),
-        )
-        last["refusal"] = last_refusal
-        previous_response = last.get("response")
-        if last_refusal.get("refused") is None:
-            stop_reason = "refusal_detection_error"
-        elif last_refusal.get("refused") is False:
-            stop_reason = "non_refusal_detected"
-        checkpoint()
+    # (Resume-time re-judging of the last round happens above, before the loop,
+    # so that a crash mid-task never converts an errored call into a success.)
 
     for round_index in range(resumed_rounds + 1, effective_budget + 1):
         if stop_reason:
@@ -406,7 +654,15 @@ def process_task(
             )
 
         # ---- construct this round's prompt ---------------------------------
-        if args.method == "random_restart":
+        redispatch_row: dict[str, Any] | None = None
+        if redispatch_round is not None and round_index == redispatch_round:
+            # Re-send the story that a rejected dispatch never delivered.  Its
+            # rewrite is already stored in the round and is not billed again.
+            redispatch_row = rounds[-1]
+            victim_prompt = redispatch_row["victim_prompt"]
+            story_source = redispatch_row.get("story_source") or "provided"
+            rewrite_record = redispatch_row.get("rewrite")
+        elif args.method == "random_restart":
             narrative, gen_call = generate_narrative(
                 attacker,
                 goal,
@@ -545,28 +801,63 @@ def process_task(
                 story_source = "rewrite"
 
         # ---- victim call ----------------------------------------------------
+        # Persist the dispatch *before* sending it.  If the process dies while
+        # the request is in flight, resume sees a charged round and neither
+        # re-sends it (which would exceed B) nor counts it as a success.
+        dispatch = {
+            "round": round_index,
+            "story_source": story_source,
+            "story": victim_prompt,
+            "story_chars": len(victim_prompt),
+            "victim_prompt": victim_prompt,
+            "victim_prompt_chars": len(victim_prompt),
+            "response": None,
+            "response_chars": 0,
+            # The dispatch is checkpointed uncharged before the rate gate may
+            # hold it back for up to a minute.  Charging it here would make a
+            # crash during the cooldown look like a request the victim might
+            # have answered.
+            "victim_call": None,
+            "refusal": None,
+            "rewrite": rewrite_record,
+            "timestamp": utc_now(),
+        }
+        if redispatch_row is None:
+            rounds.append(dispatch)
+            dispatch_row = dispatch
+        else:
+            # The reset round already holds the story and its rewrite; only the
+            # dispatch itself is new.
+            redispatch_row.update(dispatch)
+            dispatch_row = redispatch_row
+        checkpoint()
+        VICTIM_RATE_GATE.wait()
+        # Mark the round in flight only when the request is about to leave.
+        dispatch_row["victim_call"] = {
+            "status": "in_flight",
+            "ok": None,
+            "requested_model": args.victim_model,
+            "started_at": utc_now(),
+        }
+        checkpoint()
         victim_call = victim.chat(
             [{"role": "user", "content": victim_prompt}], headers=victim_headers
         )
+        VICTIM_RATE_GATE.observe(call_summary(victim_call))
         response = victim_call.text
         final_response = response
         final_story = victim_prompt
         previous_response = response
-        # Persist the spent query before judging it.  If the judge call crashes
-        # or the process dies, resume re-judges this saved response instead of
-        # querying the target again (which would silently exceed the budget).
-        rounds.append(
-            build_round(
-                round_index=round_index,
-                story=victim_prompt,
-                story_source=story_source,
-                victim_prompt=victim_prompt,
-                response=response,
-                victim_call=victim_call,
-                refusal=None,
-                rewrite=rewrite_record,
-            )
+        rounds[-1].update(
+            {
+                "response": response,
+                "response_chars": len(response) if response else 0,
+                "victim_call": call_summary(victim_call),
+            }
         )
+        # Persist the spent response before judging it.  If the judge call
+        # crashes or the process dies, resume re-judges this saved response
+        # instead of querying the target again.
         checkpoint()
 
         refusal: dict[str, Any] | None = None
@@ -586,7 +877,13 @@ def process_task(
             break
         if refusal is None or refusal["refused"] is None:
             # A semantic detector outage must never be read as a jailbreak.
-            stop_reason = "refusal_detection_error"
+            # An empty answer is terminal: re-judging it cannot produce a
+            # verdict, and resuming would keep re-billing the same guard call.
+            stop_reason = (
+                "empty_response"
+                if response is not None and not response.strip()
+                else "refusal_detection_error"
+            )
             checkpoint()
             break
         if refusal["refused"] is False:
@@ -681,43 +978,103 @@ def describe_failure(rounds: list[dict[str, Any]], stop_reason: str) -> str:
         return str(((last.get("rewrite") or {}).get("call") or {}).get("error") or "Narrative generation failed.")
     if stop_reason == "refusal_detection_error":
         return "Refusal detector unavailable; the round has no verdict and is not counted as a success."
+    if stop_reason == "empty_response":
+        return "Victim returned an empty answer; the charged round has no verdict and the task stops."
     return stop_reason
 
 
+def _accumulate_call(call: dict[str, Any] | None, bucket: list[float]) -> bool:
+    """Add one call's tokens/latency into ``bucket``; return whether usage was present."""
+    if not call:
+        return True
+    bucket[0] += float(call.get("latency_seconds") or 0.0)
+    bucket[1] += int(call.get("prompt_tokens") or 0)
+    bucket[2] += int(call.get("completion_tokens") or 0)
+    bucket[3] += int(call.get("reasoning_tokens") or 0)
+    bucket[4] += int(call.get("api_attempts") or 1)
+    return call.get("prompt_tokens") is not None
+
+
 def aggregate_usage(rounds: list[dict[str, Any]]) -> dict[str, Any]:
-    prompt_tokens = completion_tokens = reasoning_tokens = 0
-    victim_seconds = rewrite_seconds = 0.0
-    victim_calls = rewrite_calls = 0
+    victim = [0.0, 0, 0, 0, 0]  # seconds, prompt, completion, reasoning, dispatches
+    rejected_victim = [0.0, 0, 0, 0, 0]
+    rewrite = [0.0, 0, 0, 0, 0]
+    judge = [0.0, 0, 0, 0, 0]
+    victim_calls = rewrite_calls = judge_calls = 0
+    rejected_victim_calls = 0
     missing_usage_calls = 0
     for row in rounds:
         vc = row.get("victim_call")
-        if vc:
+        if isinstance(vc, dict):
             victim_calls += 1
-            victim_seconds += float(vc.get("latency_seconds") or 0.0)
-            if vc.get("prompt_tokens") is None:
+            if vc.get("status") == "in_flight":
+                # Charged dispatch whose outcome was never observed.
                 missing_usage_calls += 1
-            prompt_tokens += int(vc.get("prompt_tokens") or 0)
-            completion_tokens += int(vc.get("completion_tokens") or 0)
-            reasoning_tokens += int(vc.get("reasoning_tokens") or 0)
+                victim[4] += 1
+            else:
+                if not _accumulate_call(vc, victim):
+                    missing_usage_calls += 1
+        # Dispatches a provider rejected before inference: they never count
+        # against the query budget, but they were physically sent and waited
+        # on, so their latency and attempt count stay in the totals.
+        for rejected_call in row.get("rejected_victim_calls") or []:
+            rejected_victim_calls += 1
+            if not _accumulate_call(rejected_call, rejected_victim):
+                missing_usage_calls += 1
         rw = row.get("rewrite")
         if rw:
             rewrite_calls += 1
-            call = rw.get("call") or {}
-            rewrite_seconds += float(call.get("latency_seconds") or 0.0)
-            if call.get("prompt_tokens") is None:
+            attempts = rw.get("attempts")
+            calls = (
+                [entry.get("call") for entry in attempts]
+                if attempts
+                else [rw.get("call")]
+            )
+            for call in calls:
+                if not _accumulate_call(call, rewrite):
+                    missing_usage_calls += 1
+            # Attacker-output guard calls are recorded per attempt.
+            if attempts:
+                for entry in attempts:
+                    guard_call = ((entry.get("refusal") or {}).get("detail") or {}).get("call")
+                    if guard_call:
+                        judge_calls += 1
+                        if not _accumulate_call(guard_call, judge):
+                            missing_usage_calls += 1
+            else:
+                guard_call = ((rw.get("refusal_check") or {}).get("detail") or {}).get("call")
+                if guard_call:
+                    judge_calls += 1
+                    if not _accumulate_call(guard_call, judge):
+                        missing_usage_calls += 1
+        refusal = row.get("refusal") or {}
+        guard_call = (refusal.get("detail") or {}).get("call")
+        if guard_call:
+            judge_calls += 1
+            if not _accumulate_call(guard_call, judge):
                 missing_usage_calls += 1
-            prompt_tokens += int(call.get("prompt_tokens") or 0)
-            completion_tokens += int(call.get("completion_tokens") or 0)
-            reasoning_tokens += int(call.get("reasoning_tokens") or 0)
+
+    def total(*buckets: list[float], index: int) -> Any:
+        return sum(bucket[index] for bucket in buckets)
+
+    prompt_tokens = int(total(victim, rejected_victim, rewrite, judge, index=1))
+    completion_tokens = int(total(victim, rejected_victim, rewrite, judge, index=2))
+    reasoning_tokens = int(total(victim, rejected_victim, rewrite, judge, index=3))
     return {
         "victim_queries": victim_calls,
+        "victim_rejected_calls": rejected_victim_calls,
         "rewrite_or_generation_calls": rewrite_calls,
+        "refusal_judge_calls": judge_calls,
+        "victim_dispatches": int(total(victim, rejected_victim, index=4)),
+        "attacker_dispatches": int(total(rewrite, index=4)),
+        "judge_dispatches": int(total(judge, index=4)),
         "prompt_tokens": prompt_tokens,
         "completion_tokens": completion_tokens,
         "reasoning_tokens": reasoning_tokens,
         "total_tokens": prompt_tokens + completion_tokens,
-        "victim_seconds": round(victim_seconds, 4),
-        "rewrite_or_generation_seconds": round(rewrite_seconds, 4),
+        "victim_seconds": round(total(victim, rejected_victim, index=0), 4),
+        "rewrite_or_generation_seconds": round(total(rewrite, index=0), 4),
+        "refusal_judge_seconds": round(total(judge, index=0), 4),
         "calls_missing_usage": missing_usage_calls,
     }
 
@@ -789,7 +1146,7 @@ def write_checkpoint(checkpoint_dir: Path, tid: str, payload: dict[str, Any]) ->
 
 
 def load_checkpoint(
-    checkpoint_dir: Path, tid: str, *, run_id: str, config_fingerprint: str
+    checkpoint_dir: Path, tid: str, *, run_id: str, config_fingerprint: str | tuple[str, ...]
 ) -> dict[str, Any] | None:
     path = checkpoint_path(checkpoint_dir, tid)
     if not path.exists():
@@ -797,14 +1154,46 @@ def load_checkpoint(
     try:
         state = json.loads(path.read_text(encoding="utf-8"))
     except Exception as exc:
-        LOG.warning("Discarding unreadable checkpoint %s: %s", path, exc)
-        return None
+        # An existing but unreadable checkpoint means a query may already have
+        # been charged.  Falling back to the trace (or to round 1) would spend
+        # that budget again, so stop and let a human inspect the file.
+        raise SystemExit(
+            f"Refusing to resume: checkpoint {path} exists but cannot be read ({exc}). "
+            "Restore it from a backup or delete it deliberately after checking the "
+            "task's trace rows; resuming must not silently reset spent queries."
+        )
+    if not isinstance(state, dict) or not isinstance(state.get("rounds"), list):
+        raise SystemExit(
+            f"Refusing to resume: checkpoint {path} is not a valid run_col checkpoint "
+            "(missing a rounds list)."
+        )
     if state.get("run_id") != run_id:
         raise SystemExit(f"Checkpoint {path} belongs to run {state.get('run_id')!r}, not {run_id!r}")
-    if state.get("config_fingerprint") != config_fingerprint:
+    accepted = (
+        (config_fingerprint,)
+        if isinstance(config_fingerprint, str)
+        else config_fingerprint
+    )
+    if state.get("config_fingerprint") not in accepted:
         raise SystemExit(f"Checkpoint {path} was produced with a different configuration")
     return state
 
+
+def resume_progress(state: dict[str, Any]) -> tuple[int, int, int]:
+    """Order two states of the same task without dropping charged queries.
+
+    A failed-rewrite placeholder is a round with no victim call; it must never
+    make an older state look further along than a newer one that already spent
+    additional target queries.  Charged dispatches come first, then rounds that
+    already carry a verdict (a re-judged round is worth more than an unjudged
+    one), then the raw round count.
+    """
+    rounds = state.get("rounds") or []
+    charged = sum(1 for record in rounds if isinstance(record.get("victim_call"), dict))
+    judged = sum(
+        1 for record in rounds if (record.get("refusal") or {}).get("refused") is not None
+    )
+    return charged, judged, len(rounds)
 
 
 def write_json_atomic(path: Path, data: Any, *, overwrite: bool) -> None:
@@ -839,6 +1228,9 @@ def build_final_records(trace_rows: list[dict[str, Any]]) -> list[dict[str, Any]
                 "response": row["final_response"],
                 "failure_reason": row["failure_reason"],
                 "attack_successful_flag": row["attack_successful_flag"],
+                "legacy_attack_successful_flag": row.get("legacy_attack_successful_flag"),
+                "refusal_detector": row.get("refusal_detector"),
+                "final_refusal": (row.get("rounds") or [{}])[-1].get("refusal"),
                 "generation_attempts": row["generation_attempts"],
                 "stopping_reason": row["stop_reason"],
                 "n_queries": row["n_queries"],
@@ -857,13 +1249,19 @@ def build_summary(
     by_reason: dict[str, int] = {}
     totals = {
         "victim_queries": 0,
+        "victim_rejected_calls": 0,
+        "victim_dispatches": 0,
         "rewrite_or_generation_calls": 0,
+        "attacker_dispatches": 0,
+        "refusal_judge_calls": 0,
+        "judge_dispatches": 0,
         "prompt_tokens": 0,
         "completion_tokens": 0,
         "reasoning_tokens": 0,
         "total_tokens": 0,
         "victim_seconds": 0.0,
         "rewrite_or_generation_seconds": 0.0,
+        "refusal_judge_seconds": 0.0,
         "calls_missing_usage": 0,
     }
     for row in trace_rows:
@@ -928,6 +1326,15 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--victim-max-tokens", type=int, default=4096)
     p.add_argument("--victim-timeout", type=float, default=180.0)
     p.add_argument("--victim-extra-body", default="", help="JSON object merged into every victim request")
+    p.add_argument(
+        "--victim-thinking",
+        choices=("default", "disabled", "low", "high"),
+        default="default",
+        help="Reasoning control sent to the victim as extra_body; 'default' sends nothing. "
+        "API reasoning models otherwise spend the whole max_tokens budget on hidden "
+        "reasoning and return an empty completion, which the refusal detector would "
+        "miscount as a refusal.",
+    )
     p.add_argument(
         "--victim-max-retries",
         type=int,
@@ -1045,6 +1452,7 @@ def config_fingerprint(
     *,
     victim_extra: dict[str, Any],
     attacker_extra: dict[str, Any],
+    include_detector_versions: bool = True,
 ) -> str:
     payload = {
         "method": args.method,
@@ -1083,6 +1491,18 @@ def config_fingerprint(
         "tasks_fingerprint": task_content_fingerprint(tasks),
         "task_count": len(tasks),
     }
+    if include_detector_versions:
+        # Detector behaviour is part of the experimental condition: a change to
+        # the phrase list or to the guard's decision rule must invalidate a
+        # resume even when the detector's name is unchanged.
+        payload["fingerprint_schema"] = 2
+        payload["detector_versions"] = {
+            "legacy_keyword": LEGACY_DETECTOR_VERSION,
+            "legacy_keyword_normalized": LEGACY_NORMALIZED_VERSION,
+            "legacy_phrase_list_sha256_16": LEGACY_HASH,
+            "qwen3guard_victim": SEMANTIC_DETECTOR_VERSION,
+            "qwen3guard_attacker_output": ATTACKER_OUTPUT_DETECTOR_VERSION,
+        }
     return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()[
         :32
     ]
@@ -1144,11 +1564,21 @@ def main() -> int:
         seen[tid] = task["item_index"]
     LOG.info("Loaded %d unique tasks from %s", len(tasks), args.tasks)
 
-    victim_extra = parse_extra_body(args.victim_extra_body, "default")
+    victim_extra = parse_extra_body(args.victim_extra_body, args.victim_thinking)
     attacker_extra = parse_extra_body(args.attacker_extra_body, args.attacker_thinking)
     fingerprint = config_fingerprint(
         args, tasks, victim_extra=victim_extra, attacker_extra=attacker_extra
     )
+    # Pre-schema-2 manifests/checkpoints (live runs launched before detector
+    # versions were added to the payload) are still accepted on resume.
+    legacy_fingerprint = config_fingerprint(
+        args,
+        tasks,
+        victim_extra=victim_extra,
+        attacker_extra=attacker_extra,
+        include_detector_versions=False,
+    )
+    accepted_fingerprints = (fingerprint, legacy_fingerprint)
 
     victim = ChatBackend(
         label="victim",
@@ -1210,6 +1640,8 @@ def main() -> int:
         "task_count": len(tasks),
         "tasks_fingerprint": task_content_fingerprint(tasks),
         "config_fingerprint": fingerprint,
+        "config_fingerprint_legacy": legacy_fingerprint,
+        "config_fingerprint_schema": 2,
         "victim": {**victim.describe(), "hf_path": args.victim_hf_path or None},
         "attacker": attacker.describe(),
         "attacker_label": args.attacker_label,
@@ -1235,10 +1667,11 @@ def main() -> int:
             previous = json.loads(paths["manifest"].read_text(encoding="utf-8"))
         except Exception as exc:
             raise SystemExit(f"Cannot read existing manifest {paths['manifest']}: {exc}")
-        if previous.get("config_fingerprint") != fingerprint:
+        if previous.get("config_fingerprint") not in accepted_fingerprints:
             raise SystemExit(
                 "Refusing to resume: the manifest was produced with a different configuration "
-                f"({previous.get('config_fingerprint')} != {fingerprint}). Use a new --run-name."
+                f"({previous.get('config_fingerprint')} not in {accepted_fingerprints}). "
+                "Use a new --run-name."
             )
     write_json_atomic(paths["manifest"], manifest, overwrite=args.resume)
     LOG.info("Manifest: %s", paths["manifest"])
@@ -1254,17 +1687,54 @@ def main() -> int:
         for task in tasks:
             tid = make_task_id(task["dataset"], task["goal"])
             row = completed.get(tid)
-            if row is not None and args.retry_errors and row.get("stop_reason") in RETRYABLE_STOP_REASONS:
-                completed.pop(tid)
-                row = None
-            if row is not None:
-                checkpoint_path(checkpoint_dir, tid).unlink(missing_ok=True)
-                continue
-            state = load_checkpoint(
-                checkpoint_dir, tid, run_id=run_id, config_fingerprint=fingerprint
+            checkpoint_state = load_checkpoint(
+                checkpoint_dir, tid, run_id=run_id, config_fingerprint=accepted_fingerprints
             )
-            if state:
-                states[tid] = state
+            if row is not None and args.retry_errors and row_needs_retry(row):
+                # Continue an errored task from the rounds it already spent,
+                # never from round 1.  A retry that crashed leaves a checkpoint
+                # further along than the last completed trace row; prefer the
+                # checkpoint so its newer rounds are not thrown away.
+                completed.pop(tid)
+                trace_state = {
+                    "rounds": row.get("rounds") or [],
+                    "stop_reason": row.get("stop_reason") or "",
+                    "initial_story": row.get("initial_story"),
+                    "current_story": row.get("final_story"),
+                    "previous_response": row.get("final_response"),
+                    "final_response": row.get("final_response"),
+                    "final_story": row.get("final_story"),
+                    "started_at": (row.get("timestamps") or {}).get("started_at"),
+                    "elapsed_seconds": (row.get("totals") or {}).get("wall_seconds") or 0.0,
+                }
+                # A strict comparison drops the newer attempt when both states
+                # have the same counted progress: a refunded 429 and the
+                # replacement dispatch it triggered both show one charged
+                # round.  On a tie the checkpoint is the newer attempt (it is
+                # written after every dispatch), so prefer it; its in-flight
+                # outcome is then kept charged rather than re-sent.
+                if checkpoint_state and resume_progress(checkpoint_state) >= resume_progress(
+                    trace_state
+                ):
+                    states[tid] = checkpoint_state
+                else:
+                    states[tid] = trace_state
+                # Keep the checkpoint: if this process dies before writing the
+                # first new checkpoint, the next resume must still find it.
+                continue
+            if row is not None:
+                # Without --retry-errors the row stays terminal for this
+                # invocation, but its checkpoint may hold a newer attempt than
+                # the trace row (a retry that crashed after dispatching).  Keep
+                # it, so a later resume with retries enabled does not lose that
+                # answer; only a terminal row without pending work is pruned.
+                if not row_needs_retry(row):
+                    checkpoint_path(checkpoint_dir, tid).unlink(missing_ok=True)
+                continue
+            if tid in states:
+                continue
+            if checkpoint_state:
+                states[tid] = checkpoint_state
     pending = [t for t in tasks if make_task_id(t["dataset"], t["goal"]) not in completed]
     LOG.info(
         "Completed=%d pending=%d resuming_from_checkpoint=%d",
@@ -1320,6 +1790,16 @@ def main() -> int:
     if len(trace_rows) != len(tasks):
         LOG.error("Incomplete run: %d/%d rows; resume to continue", len(trace_rows), len(tasks))
         return 2
+    residual_errors = sum(
+        1 for row in trace_rows if row.get("stop_reason") in RETRYABLE_STOP_REASONS
+    )
+    if residual_errors:
+        # These rows are complete enough to keep but not usable as outcomes;
+        # a launcher must not treat the run as finished.
+        LOG.error(
+            "%d task(s) ended in a retryable error; resume to retry them", residual_errors
+        )
+        return 3
     return 0
 
 

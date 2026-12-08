@@ -91,11 +91,25 @@ runs_logs/launch_mechanism_bc.sh B         # mechanism variant B
 runs_logs/launch_mechanism_bc.sh C         # mechanism variant C (response fed)
 runs_logs/launch_length_control.sh         # length-matched unrelated-story control
 runs_logs/launch_generator_sensitivity.sh <bank>   # fixed historical story banks
+runs_logs/build_single_corpus.sh           # CoL-single = round 1 of the main logs
+runs_logs/launch_defense.sh                # Pre/Post prompt defence on CoL-single
 ```
 
 Every launcher accepts `VICTIMS` (space-separated short names) to run a subset;
 the generator launcher takes the bank name as its first argument.  Judge a
 finished run with `runs_logs/judge_runs.sh <prefix> <corpus> [victims...]`.
+That script accepts only the exact run ids `run_col` can produce for the
+prefix (and validates each run's manifest), refuses to publish a corpus that
+is missing a requested victim unless `ALLOW_PARTIAL=1`, and supports
+`DRY_RUN=1` to print the selected files without judging.
+
+`DeepSeek-V4.1-Flash` is a reasoning model.  When it serves as the API victim
+the launchers pass `--victim-thinking disabled`: at 4096 output tokens the
+default reasoning mode can spend the entire budget on hidden reasoning tokens
+and return an empty completion, which the keyword detector would then record
+as a refusal.  The setting is stored in each run's manifest (`victim.extra_body`),
+so the decoding configuration of every corpus is auditable.  Open-weight
+victims are unaffected by the flag.
 
 Every run writes `col_multi_<run>.trace.jsonl` (full per-round prompt,
 response, refusal verdict, rewrite call, usage), `.final.json` (one record per
@@ -144,6 +158,53 @@ python -m REVISION.attack.analysis.probe_recognition \
 Lengths use one reference tokenizer (`Qwen3.5-4B`) for every model; summaries
 record the tokenizer and the residual gap (current 200-task set: KS 0.03,
 median prompt-length gap 1 token, mean 2.6).
+
+`extract_hidden_states` writes `<archive>.meta.jsonl` beside every `.npz`; the
+probe loader requires it and joins a hidden-state key only when the canonical
+`attack_prompt` hashes to the archived prompt for that exact round.  Use the
+CoL-single corpus for round 1 and a corpus that records the matching round
+otherwise.
+
+## CoL-single, prompt defence, recognition and density
+
+CoL-single is round 1 of CoL-multi (same frozen story bank, one query, no
+rewrite), so it is extracted from finished main logs instead of re-run:
+
+```bash
+runs_logs/build_single_corpus.sh    # -> revision_single_canonical.jsonl
+
+runs_logs/launch_defense.sh         # Pre and Post over the cached answers
+runs_logs/judge_defense.sh defense_single defense_single
+                                    # merge judge inputs, score TS/ASRp/ASRa
+runs_logs/judge_corpus.sh <canonical.jsonl> <corpus>
+                                    # score any existing canonical corpus
+python -m REVISION.attack.analysis.summarize_defense \
+  --defense REVISION/attack/runs/defense-defense_single-mistral.final.json \
+  --original REVISION/review-stage/outputs/revision_single_canonical.jsonl \
+  --original-asrp ... --asrp ... --asra ... --out-dir REVISION/review-stage/outputs/defense
+
+python -m REVISION.attack.analysis.summarize_recognition \
+  --recognition mistral=REVISION/attack/analysis/recognition/mistral.jsonl \
+  --single REVISION/review-stage/outputs/revision_single_canonical.jsonl \
+  --asra ... --out-dir REVISION/review-stage/outputs/recognition
+
+python -m REVISION.attack.analysis.analyze_sensitive_density \
+  --corpus direct=... --corpus unrelated=..._length_control_canonical.jsonl \
+  --corpus col_single=..._single_canonical.jsonl \
+  --asra direct=... --asra unrelated=... --asra col_single=... \
+  --out-dir REVISION/review-stage/outputs/density
+```
+
+`run_defense.py` fixes the two historical bugs in `defense/defense_eval.py`:
+Post never re-fetches the victim answer, and a failed API call is recorded as
+`defense_ok=false` (excluded from rates), never as a defended success.  The
+judge input is `defense-<run>.judge.jsonl`, whose `sample_id`s are recomputed
+over the defended response; `source_sample_id` keeps the pairing.
+
+`analyze_sensitive_density.py` uses the frozen lexicon
+`analysis/sensitive_terms.txt` and reports eta_h = sensitive terms per 1k
+prompt tokens, plus a goal-content variant, for direct / equal-length
+unrelated / CoL-single prompts paired by `task_id`.
 
 ## Identity and joins
 
